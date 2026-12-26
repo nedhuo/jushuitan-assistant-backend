@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-聚水潭分销助手后端服务：面向**聚水潭 ERP 分销端**的轻量级自研开放平台网关、本地库存与订单镜像缓存、安卓客户端 REST API 以及**远程只读 MCP Server**。
+开源通用的**聚水潭 ERP 助手**后端服务：提供开箱即用的开放平台网关、本地库存与订单镜像缓存、移动端 REST API 以及**远程只读 MCP Server**（无任何私有企业硬编码，全部业务参数可动态配置；v1.0 优先完善分销与轻量审单推单闭环，后续按需扩展分仓、采购与仓配等通用 ERP 能力）。
 
 - 配套安卓客户端仓库：[nedhuo/jushuitan-assistant-android](https://github.com/nedhuo/jushuitan-assistant-android)
 
