@@ -4,7 +4,7 @@
 
 聚水潭分销助手后端服务：面向**聚水潭 ERP 分销端**的轻量级自研开放平台网关、本地库存与订单镜像缓存、安卓客户端 REST API 以及**远程只读 MCP Server**。
 
-- 配套安卓客户端仓库：[nedhuohuo/jushuitan-assistant-android](https://github.com/nedhuohuo/jushuitan-assistant-android)
+- 配套安卓客户端仓库：[nedhuo/jushuitan-assistant-android](https://github.com/nedhuo/jushuitan-assistant-android)
 
 ## 核心能力
 

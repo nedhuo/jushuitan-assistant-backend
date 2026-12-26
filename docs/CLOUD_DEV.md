@@ -6,7 +6,7 @@
 
 1. 打开 Antigravity（桌面 App 或网页版 [antigravity.google.com](https://antigravity.google.com)）。
 2. 在左侧 **Projects** 点击新建项目，选择 **Cloud / Remote** 并连接 GitHub。
-3. 勾选 `nedhuohuo/jushuitan-assistant-backend`（可同时勾选 `nedhuohuo/jushuitan-assistant-android` 放在同一个云端项目里协同开发）。
+3. 勾选 `nedhuo/jushuitan-assistant-backend`（可同时勾选 `nedhuo/jushuitan-assistant-android` 放在同一个云端项目里协同开发）。
 4. 进入新会话后，容器启动时会自动按 `.agents/environment.json` 安装 Python 依赖；如需进一步自定义环境（如安装额外系统工具），可在对话中运行 `/env-setup`。
 
 ## 2. 安全配置凭证（重要）
