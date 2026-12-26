@@ -11,6 +11,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.archives import router as archives_router
+from app.api.auth import router as auth_router
+from app.api.dashboard import router as dashboard_router
+from app.api.orders import router as orders_router
+from app.api.supply import router as supply_router
 from app.api.webhook import router as webhook_router
 from app.config import Settings, get_settings
 from app.db.base import Base, create_db_engine
@@ -25,6 +30,7 @@ from app.mcp_server.auth import McpBearerAuthMiddleware
 from app.mcp_server.server import create_mcp_server
 from app.scheduler import build_scheduler
 from app.schemas.common import HealthResponse, ensure_tz
+from app.services.auth_service import bootstrap_admin_if_empty
 from app.services.sync_service import SyncService
 
 logger = logging.getLogger(__name__)
@@ -73,6 +79,11 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if engine is not None:
             Base.metadata.create_all(bind=engine)
+
+        with session_factory() as db:
+            bootstrapped = bootstrap_admin_if_empty(db, app_settings)
+            if bootstrapped is not None:
+                logger.info("Bootstrapped initial admin user: %s", bootstrapped.username)
 
         if app_settings.dev_mock_mode and app_settings.app_env.lower() == "dev":
             with session_factory() as db:
@@ -132,6 +143,11 @@ def create_app(
             return JSONResponse(status_code=503, content=payload.model_dump(mode="json"))
         return payload
 
+    app.include_router(auth_router)
+    app.include_router(dashboard_router)
+    app.include_router(supply_router)
+    app.include_router(orders_router)
+    app.include_router(archives_router)
     app.include_router(webhook_router)
 
     # Mount strictly read-only MCP Streamable HTTP server with isolated Bearer API key auth.
