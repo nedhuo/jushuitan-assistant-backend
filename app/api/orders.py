@@ -1,4 +1,4 @@
-"""Order read/refresh REST endpoints (/api/v1/orders/*)."""
+"""Order read, refresh, and audited write REST endpoints (/api/v1/orders/*)."""
 
 from __future__ import annotations
 
@@ -7,12 +7,29 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import VIEWER_PLUS, get_app_settings, get_jst_gateway, require_roles
+from app.api.deps import (
+    OPERATOR_PLUS,
+    VIEWER_PLUS,
+    get_app_settings,
+    get_jst_gateway,
+    require_roles,
+)
 from app.config import Settings
+from app.db.models import User
 from app.db.session import get_db
 from app.jushuitan.gateway import JushuitanGateway
 from app.schemas.common import PaginatedResponse
-from app.schemas.order import OrderDetail, OrderStatusLiteral, OrderSummary
+from app.schemas.order import (
+    CancelOrderRequest,
+    ExceptionOrderRequest,
+    LogisticsOrderRequest,
+    OrderDetail,
+    OrderStatusLiteral,
+    OrderSummary,
+    ReleaseOrderRequest,
+    RemarkOrderRequest,
+    WarehouseOrderRequest,
+)
 from app.services.order_service import OrderService
 
 router = APIRouter(prefix="/api/v1/orders", tags=["orders"])
@@ -74,3 +91,125 @@ async def refresh_order(
 ) -> OrderDetail:
     """Fetch live order state from Jushuitan, update local cache, and return details."""
     return await order_service.refresh_order(db, settings, o_id, gateway)
+
+
+@router.post("/{o_id}/release", response_model=OrderDetail)
+async def release_order(
+    o_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+    payload: ReleaseOrderRequest | None = None,
+) -> OrderDetail:
+    """Release a WaitConfirm order to upstream supplier by uploading release label."""
+    req = payload or ReleaseOrderRequest()
+    return await order_service.release_order(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        remark=req.remark,
+        confirm_shortage=req.confirm_shortage,
+    )
+
+
+@router.post("/{o_id}/exception", response_model=OrderDetail)
+async def mark_order_exception(
+    o_id: int,
+    payload: ExceptionOrderRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+) -> OrderDetail:
+    """Mark an order as exception and stop downstream fulfillment."""
+    return await order_service.mark_exception(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        reason=payload.reason,
+    )
+
+
+@router.post("/{o_id}/remark", response_model=OrderDetail)
+async def update_order_remark(
+    o_id: int,
+    payload: RemarkOrderRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+) -> OrderDetail:
+    """Update seller remark on an order."""
+    return await order_service.update_remark(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        remark=payload.remark,
+    )
+
+
+@router.post("/{o_id}/warehouse", response_model=OrderDetail)
+async def modify_order_warehouse(
+    o_id: int,
+    payload: WarehouseOrderRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+) -> OrderDetail:
+    """Switch the shipping/distribution warehouse on an order."""
+    return await order_service.modify_warehouse(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        wms_co_id=payload.wms_co_id,
+    )
+
+
+@router.post("/{o_id}/logistics", response_model=OrderDetail)
+async def modify_order_logistics(
+    o_id: int,
+    payload: LogisticsOrderRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+) -> OrderDetail:
+    """Change the logistics company on an order."""
+    return await order_service.modify_logistics(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        lc_id=payload.lc_id,
+    )
+
+
+@router.post("/{o_id}/cancel", response_model=OrderDetail)
+async def cancel_order(
+    o_id: int,
+    payload: CancelOrderRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    gateway: Annotated[JushuitanGateway, Depends(get_jst_gateway)],
+    user: Annotated[User, Depends(require_roles(*OPERATOR_PLUS))],
+) -> OrderDetail:
+    """Cancel an eligible unshipped order by internal o_id."""
+    return await order_service.cancel_order(
+        db,
+        settings,
+        o_id=o_id,
+        user=user,
+        gateway=gateway,
+        reason=payload.reason,
+    )

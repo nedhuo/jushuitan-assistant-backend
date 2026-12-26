@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api.admin import router as admin_router
 from app.api.archives import router as archives_router
 from app.api.auth import router as auth_router
 from app.api.dashboard import router as dashboard_router
@@ -148,6 +149,7 @@ def create_app(
     app.include_router(supply_router)
     app.include_router(orders_router)
     app.include_router(archives_router)
+    app.include_router(admin_router)
     app.include_router(webhook_router)
 
     # Mount strictly read-only MCP Streamable HTTP server with isolated Bearer API key auth.

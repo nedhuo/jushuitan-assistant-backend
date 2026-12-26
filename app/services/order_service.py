@@ -1,10 +1,10 @@
-"""Order read queries, supply line-item tagging, overdue tracking, and single-order refresh."""
+"""Order read/write business logic, supply tagging, overdue tracking, and audit logging."""
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -12,10 +12,18 @@ from sqlalchemy import ColumnElement, String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db.models import OrderCache, utc_now
-from app.errors import BadRequestError, JstApiError, NotFoundError
+from app.db.models import OrderCache, User, utc_now
+from app.errors import (
+    BadRequestError,
+    InvalidStateError,
+    JstApiError,
+    NotFoundError,
+    OrderAlreadyReleasedError,
+    ShortageConfirmRequiredError,
+)
 from app.schemas.common import SHANGHAI_TZ, PaginatedResponse, ensure_tz
 from app.schemas.order import OrderDetail, OrderItemWithSupply, OrderSummary
+from app.services.audit_service import AuditResultStatus, AuditService
 from app.services.settings_service import RuntimeSettings, SettingsService
 from app.services.supply_service import SupplyEvaluation, evaluate_inventory_map
 
@@ -23,6 +31,13 @@ logger = logging.getLogger(__name__)
 
 MAX_PAGE_SIZE = 200
 MAX_OVERDUE_LIMIT = 100
+
+_EXCEPTION_ALLOWED_STATUSES: frozenset[str] = frozenset(
+    {"WaitConfirm", "WaitOuterSent", "Delivering"}
+)
+_WAREHOUSE_ALLOWED_STATUSES: frozenset[str] = frozenset({"WaitConfirm", "Question"})
+_LOGISTICS_ALLOWED_STATUSES: frozenset[str] = frozenset({"WaitConfirm", "Question"})
+_CANCEL_ALLOWED_STATUSES: frozenset[str] = frozenset({"WaitPay", "WaitConfirm", "Question"})
 
 
 def _normalize_utc(dt: datetime) -> datetime:
@@ -400,7 +415,10 @@ def _matches_exact_sku(parsed_items: Sequence[Mapping[str, Any]], target_sku_id:
 
 
 class OrderService:
-    """Business service for order queries, supply tagging, overdue tracking, and refresh."""
+    """Business service for order queries, supply tagging, overdue tracking, and audited writes."""
+
+    def __init__(self, audit_service: AuditService | None = None) -> None:
+        self._audit = audit_service or AuditService()
 
     @staticmethod
     def list_orders(
@@ -655,3 +673,527 @@ class OrderService:
         upsert_raw_order(db, matched_row, synced_at=now)
         db.commit()
         return OrderService.get_order_detail(db, app_settings, o_id=o_id, now=now)
+
+    def _record_audit(
+        self,
+        db: Session,
+        *,
+        user: User,
+        action: str,
+        o_id: int,
+        request_payload: Mapping[str, Any],
+        result_status: AuditResultStatus,
+        error_message: str | None = None,
+    ) -> None:
+        self._audit.record(
+            db,
+            user=user,
+            action=action,
+            target_id=str(o_id),
+            request_payload=request_payload,
+            result_status=result_status,
+            error_message=error_message,
+        )
+
+    def _load_order_for_write(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        action: str,
+        request_payload: Mapping[str, Any],
+    ) -> OrderDetail:
+        try:
+            return self.get_order_detail(db, app_settings, o_id=o_id)
+        except Exception as exc:
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=str(exc),
+            )
+            raise
+
+    async def _call_gateway_audited(
+        self,
+        db: Session,
+        *,
+        user: User,
+        action: str,
+        o_id: int,
+        request_payload: Mapping[str, Any],
+        gateway: Any,
+        operation: Callable[[], Awaitable[Any]],
+    ) -> None:
+        if gateway is None:
+            msg = "订单写操作需要聚水潭网关客户端"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise BadRequestError(msg)
+        try:
+            await operation()
+        except Exception as exc:
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=str(exc),
+            )
+            raise
+
+    async def _refresh_after_write(
+        self,
+        db: Session,
+        app_settings: Settings,
+        o_id: int,
+        gateway: Any,
+    ) -> OrderDetail:
+        try:
+            return await self.refresh_order(db, app_settings, o_id, gateway)
+        except Exception as exc:
+            logger.warning(
+                "Post-write refresh failed for o_id=%s after upstream write succeeded: %s",
+                o_id,
+                exc,
+            )
+            db.rollback()
+            return self.get_order_detail(db, app_settings, o_id=o_id)
+
+    async def release_order(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        remark: str | None = None,
+        confirm_shortage: bool = False,
+    ) -> OrderDetail:
+        """Release a WaitConfirm order by tagging release_label (writing remark first if given)."""
+        action = "order.release"
+        cleaned_remark = remark.strip() if remark is not None else ""
+        request_payload: dict[str, Any] = {
+            "remark": cleaned_remark or None,
+            "confirm_shortage": confirm_shortage,
+        }
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        runtime = SettingsService.get_runtime_settings(db, app_settings)
+        request_payload["release_label"] = runtime.release_label
+
+        # Guard 1: Idempotency — already tagged orders return 409 noop without calling Jushuitan.
+        if detail.is_released:
+            msg = "该订单已打上放行标签，无需重复操作"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="noop",
+                error_message=msg,
+            )
+            raise OrderAlreadyReleasedError(msg)
+
+        # Guard 2: Only WaitConfirm orders may be released.
+        if detail.status != "WaitConfirm":
+            msg = f"当前订单状态 {detail.status} 不允许放行推单"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        # Guard 3: Hard shortage check based on supply_service single source of truth.
+        if detail.has_out_of_stock and not confirm_shortage:
+            msg = "订单含缺货 SKU，放行推单需显式传 confirm_shortage=true"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise ShortageConfirmRequiredError(msg)
+
+        # Step 1: Write remark FIRST when provided; abort release immediately if remark fails.
+        if cleaned_remark:
+            await self._call_gateway_audited(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                gateway=gateway,
+                operation=lambda: gateway.update_order_remark(o_id=o_id, remark=cleaned_remark),
+            )
+
+        # Step 2: Upload release label to trigger ERP auto-approval.
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.upload_order_label(
+                o_id=o_id, labels=[runtime.release_label]
+            ),
+        )
+
+        # Step 3: Commit success audit BEFORE post-write refresh.
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+
+        # Step 4: Refresh single order cache and return latest detail.
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
+
+    async def mark_exception(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        reason: str,
+    ) -> OrderDetail:
+        """Mark an order as exception in Jushuitan, audit the attempt, and refresh cache."""
+        action = "order.exception"
+        cleaned_reason = reason.strip()
+        request_payload = {"reason": cleaned_reason}
+
+        if not cleaned_reason:
+            msg = "转异常原因不能为空"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise BadRequestError(msg)
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        if detail.status not in _EXCEPTION_ALLOWED_STATUSES:
+            msg = f"当前订单状态 {detail.status} 不允许转异常"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.mark_order_exception(
+                o_id=o_id, question_desc=cleaned_reason
+            ),
+        )
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
+
+    async def update_remark(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        remark: str,
+    ) -> OrderDetail:
+        """Update seller remark on an order, audit the attempt, and refresh cache."""
+        action = "order.remark"
+        request_payload = {"remark": remark}
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        if detail.status == "Cancelled":
+            msg = f"当前订单状态 {detail.status} 不允许修改备注"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.update_order_remark(o_id=o_id, remark=remark),
+        )
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
+
+    async def modify_warehouse(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        wms_co_id: int,
+    ) -> OrderDetail:
+        """Change order shipping warehouse in Jushuitan, audit the attempt, and refresh cache."""
+        action = "order.warehouse"
+        request_payload = {"wms_co_id": wms_co_id}
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        if detail.status not in _WAREHOUSE_ALLOWED_STATUSES:
+            msg = f"当前订单状态 {detail.status} 不允许切换发货仓"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.modify_order_warehouse(o_id=o_id, wms_co_id=wms_co_id),
+        )
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
+
+    async def modify_logistics(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        lc_id: str,
+    ) -> OrderDetail:
+        """Change order logistics company in Jushuitan, audit the attempt, and refresh cache."""
+        action = "order.logistics"
+        cleaned_lc_id = lc_id.strip()
+        request_payload = {"lc_id": cleaned_lc_id}
+
+        if not cleaned_lc_id:
+            msg = "物流公司编码 lc_id 不能为空"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise BadRequestError(msg)
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        if detail.status not in _LOGISTICS_ALLOWED_STATUSES:
+            msg = f"当前订单状态 {detail.status} 不允许修改快递公司"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.modify_order_logistics(o_id=o_id, lc_id=cleaned_lc_id),
+        )
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
+
+    async def cancel_order(
+        self,
+        db: Session,
+        app_settings: Settings,
+        *,
+        o_id: int,
+        user: User,
+        gateway: Any,
+        reason: str,
+    ) -> OrderDetail:
+        """Cancel an eligible unshipped order in Jushuitan, audit the attempt, and refresh cache."""
+        action = "order.cancel"
+        cleaned_reason = reason.strip()
+        request_payload = {"reason": cleaned_reason}
+
+        if not cleaned_reason:
+            msg = "取消原因不能为空"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise BadRequestError(msg)
+
+        detail = self._load_order_for_write(
+            db,
+            app_settings,
+            o_id=o_id,
+            user=user,
+            action=action,
+            request_payload=request_payload,
+        )
+        if detail.status not in _CANCEL_ALLOWED_STATUSES:
+            msg = f"当前订单状态 {detail.status} 不允许取消订单"
+            self._record_audit(
+                db,
+                user=user,
+                action=action,
+                o_id=o_id,
+                request_payload=request_payload,
+                result_status="failed",
+                error_message=msg,
+            )
+            raise InvalidStateError(msg)
+
+        await self._call_gateway_audited(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            gateway=gateway,
+            operation=lambda: gateway.cancel_order(o_id=o_id, remark=cleaned_reason),
+        )
+        self._record_audit(
+            db,
+            user=user,
+            action=action,
+            o_id=o_id,
+            request_payload=request_payload,
+            result_status="success",
+        )
+        return await self._refresh_after_write(db, app_settings, o_id, gateway)
