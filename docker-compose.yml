@@ -1,0 +1,63 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jushuitan-assistant-backend:latest
+    container_name: jushuitan-assistant-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    ports:
+      # Bind to localhost only so traffic passes through Caddy / Nginx HTTPS reverse proxy.
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # Optional automatic HTTPS reverse proxy.
+  # 1. Copy deploy/Caddyfile.example -> deploy/Caddyfile and set your real domain.
+  # 2. Start with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: jushuitan-assistant-caddy
+    profiles:
+      - https
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+# ---------------------------------------------------------------------------
+# Scaling out to external PostgreSQL (optional)
+# ---------------------------------------------------------------------------
+# By default, the backend uses SQLite in WAL mode persisted under ./data:/app/data.
+# To switch to an external PostgreSQL database (never hardcode credentials here):
+#   1. Install the PostgreSQL driver (e.g. psycopg[binary]) in pyproject.toml / image.
+#   2. Set DATABASE_URL in your host .env file:
+#        DATABASE_URL=postgresql+psycopg://<db_user>:<db_password>@<db_host>:5432/<db_name>
+#   3. Run `docker compose up -d --build` (entrypoint.sh will automatically run
+#      `alembic upgrade head` against PostgreSQL on startup).
+#   4. Once migrated off SQLite, the `./data:/app/data` volume mount is optional.
+
+volumes:
+  caddy_data:
+  caddy_config:

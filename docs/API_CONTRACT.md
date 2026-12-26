@@ -26,6 +26,7 @@
   - `NOT_FOUND` (404)：订单或 SKU 不存在
   - `INVALID_STATE` (409)：当前订单状态不允许执行该操作
   - `ORDER_ALREADY_RELEASED` (409)：已含放行标签（幂等提示）
+  - `SHORTAGE_CONFIRM_REQUIRED` (409)：订单含缺货 SKU，放行推单需显式传 `confirm_shortage: true`
   - `JST_API_ERROR` (502)：聚水潭开放平台返回业务错误（`message` 透传聚水潭原始原因）
   - `JST_RATE_LIMITED` (429)：触发聚水潭限流保护
 - **通用分页结构**：
@@ -124,7 +125,7 @@
 | `GET` | `/api/v1/orders` | `viewer+` | 分页查询订单：`status`（`WaitConfirm`/`Question`/`WaitOuterSent`/`Sent`）、`keyword`（搜 `so_id`/`o_id`/`sku_id`）、`only_overdue` (`bool`)、`only_shortage` (`bool`)、`page`、`page_size` |
 | `GET` | `/api/v1/orders/{o_id}` | `viewer+` | 查询单笔订单详情（含逐行 SKU 实时货源核验状态） |
 | `POST` | `/api/v1/orders/{o_id}/refresh` | `viewer+` | 实时回源聚水潭刷新单笔订单最新状态 |
-| `POST` | `/api/v1/orders/{o_id}/release` | `operator+` | **审核放行推单**：给订单打放行标签（可选附带 `remark`） |
+| `POST` | `/api/v1/orders/{o_id}/release` | `operator+` | **审核放行推单**：Body `{"remark": null, "confirm_shortage": false}`；含缺货 SKU 时必须 `confirm_shortage=true` 否则返回 `409 SHORTAGE_CONFIRM_REQUIRED`；若带 `remark`，先写备注成功再打放行标签（备注失败则中止推单） |
 | `POST` | `/api/v1/orders/{o_id}/exception` | `operator+` | **转异常拦截**：Body `{"reason": "缺货暂缓"}` |
 | `POST` | `/api/v1/orders/{o_id}/remark` | `operator+` | **修改卖家备注**：Body `{"remark": "..."}` |
 | `POST` | `/api/v1/orders/{o_id}/warehouse` | `operator+` | **切换发货仓/供销仓**：Body `{"wms_co_id": 10023}` |
