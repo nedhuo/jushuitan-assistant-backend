@@ -1,0 +1,25 @@
+# Automatic HTTPS reverse proxy template for jushuitan-assistant-backend.
+#
+# Setup:
+#   1. Copy this file to deploy/Caddyfile
+#   2. Replace erp-assistant.example.com with your real domain (DNS A/AAAA -> this server)
+#   3. Start with: docker compose --profile https up -d
+
+erp-assistant.example.com {
+    # Remote read-only MCP endpoint (Streamable HTTP).
+    # Disable response buffering and compression so streaming events are flushed immediately.
+    handle /mcp* {
+        reverse_proxy backend:8000 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # REST API (/api/*), Jushuitan webhooks (/webhooks/jushuitan/*), and health check (/healthz).
+    handle {
+        encode zstd gzip
+        reverse_proxy backend:8000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+}

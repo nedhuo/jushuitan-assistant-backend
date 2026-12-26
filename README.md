@@ -27,10 +27,11 @@
 - [REST API 与 MCP 接口契约 (API_CONTRACT)](./docs/API_CONTRACT.md)
 - [聚水潭开放平台接口速查 (JUSHUITAN_OPEN_API)](./docs/JUSHUITAN_OPEN_API.md)
 - [后端项目开发计划 (DEV_PLAN)](./docs/DEV_PLAN.md)
+- [生产部署与运维手册 (DEPLOYMENT)](./docs/DEPLOYMENT.md)
 
 ## 当前状态
 
-目前处于**需求与架构设计定稿阶段**，下一步将按 [PRD](./docs/PRD.md) 中的 M1 里程碑搭建后端核心代码与单元测试。
+后端阶段 1～4（基础底座、聚水潭网关、同步引擎、库存 Webhook、只读 MCP、JWT/RBAC、审单推单写闭环与审计、管理后台、Docker Compose 部署与运维文档）以及阶段 5 真实接口联调自检工具（`python -m app.live_verify`）已全部实现并通过测试；待聚水潭正式/测试凭证到位后即可执行实机联调上线。
 
 ## 开源协议
 
