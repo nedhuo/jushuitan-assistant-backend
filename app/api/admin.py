@@ -3,24 +3,21 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request, status
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
     ADMIN_ONLY,
     OPERATOR_PLUS,
-    ROLE_ADMIN,
     get_app_settings,
     require_roles,
 )
 from app.config import Settings
 from app.db.models import AuditLog, User, utc_now
 from app.db.session import get_db
-from app.errors import AppError, BadRequestError, InvalidStateError, NotFoundError
+from app.errors import AppError
 from app.jushuitan.token_manager import JstTokenManager
 from app.schemas.admin import (
     AuditLogItem,
@@ -34,15 +31,16 @@ from app.schemas.admin import (
 )
 from app.schemas.auth import UserDetail
 from app.schemas.common import PaginatedResponse, ensure_tz
-from app.services.audit_service import REDACTED_VALUE, AuditService
-from app.services.auth_service import hash_password
+from app.services.audit_service import AuditService
 from app.services.settings_service import SettingsService
 from app.services.sync_service import SyncService
+from app.services.user_service import UserService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 audit_service = AuditService()
+user_service = UserService()
 
 
 def _get_sync_service(request: Request) -> SyncService:
@@ -251,8 +249,8 @@ def list_audit_logs(
 def list_users(
     db: Annotated[Session, Depends(get_db)],
 ) -> list[UserDetail]:
-    """List all internal user accounts ordered by ID ascending."""
-    users = list(db.scalars(select(User).order_by(User.id.asc())).all())
+    """List all user accounts ordered by ID ascending."""
+    users = user_service.list_users(db)
     return [UserDetail.model_validate(user) for user in users]
 
 
@@ -266,41 +264,12 @@ def create_user(
     current_user: Annotated[User, Depends(require_roles(*ADMIN_ONLY))],
     db: Annotated[Session, Depends(get_db)],
 ) -> UserDetail:
-    """Create a new internal team member account and write a redacted audit log."""
-    username = body.username.strip()
-    if len(username) < 2:
-        raise BadRequestError("用户名长度不能少于 2 个字符")
-
-    existing = db.scalar(select(User).where(User.username == username))
-    if existing is not None:
-        raise InvalidStateError("用户名已存在")
-
-    new_user = User(
-        username=username,
-        password_hash=hash_password(body.password),
-        role=body.role,
-        is_active=True,
-        created_at=utc_now(),
-    )
-    db.add(new_user)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise InvalidStateError("用户名已存在") from exc
-    db.refresh(new_user)
-
-    audit_service.record(
+    """Create a new user account via UserService."""
+    new_user = user_service.create_user(
         db,
-        user=current_user,
-        action="admin.user_create",
-        target_id=str(new_user.id),
-        request_payload={
-            "username": new_user.username,
-            "role": new_user.role,
-            "password": REDACTED_VALUE,
-        },
-        result_status="success",
+        actor=current_user,
+        body=body,
+        audit_service=audit_service,
     )
     return UserDetail.model_validate(new_user)
 
@@ -312,50 +281,12 @@ def update_user(
     current_user: Annotated[User, Depends(require_roles(*ADMIN_ONLY))],
     db: Annotated[Session, Depends(get_db)],
 ) -> UserDetail:
-    """Update a user's role, active status, or password with last-active-admin protection."""
-    target = db.get(User, user_id)
-    if target is None:
-        raise NotFoundError(f"用户不存在: {user_id}")
-
-    would_deactivate = body.is_active is False
-    would_demote = body.role is not None and body.role != ROLE_ADMIN
-    if target.role == ROLE_ADMIN and target.is_active and (would_deactivate or would_demote):
-        other_active_admins = (
-            db.scalar(
-                select(func.count())
-                .select_from(User)
-                .where(
-                    User.role == ROLE_ADMIN,
-                    User.is_active.is_(True),
-                    User.id != target.id,
-                )
-            )
-            or 0
-        )
-        if other_active_admins < 1:
-            raise InvalidStateError("系统至少需要保留一名启用状态的管理员")
-
-    if body.role is not None:
-        target.role = body.role
-    if body.is_active is not None:
-        target.is_active = body.is_active
-    if body.password is not None:
-        target.password_hash = hash_password(body.password)
-
-    db.add(target)
-    db.commit()
-    db.refresh(target)
-
-    audit_payload: dict[str, Any] = body.model_dump(exclude_none=True)
-    if "password" in audit_payload:
-        audit_payload["password"] = REDACTED_VALUE
-
-    audit_service.record(
+    """Update a user's role, active status, or password via UserService."""
+    updated = user_service.update_user(
         db,
-        user=current_user,
-        action="admin.user_update",
-        target_id=str(target.id),
-        request_payload=audit_payload,
-        result_status="success",
+        actor=current_user,
+        user_id=user_id,
+        body=body,
+        audit_service=audit_service,
     )
-    return UserDetail.model_validate(target)
+    return UserDetail.model_validate(updated)

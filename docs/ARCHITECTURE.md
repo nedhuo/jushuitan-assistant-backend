@@ -52,56 +52,62 @@
 ```text
 jushuitan-assistant-backend/
 ├── pyproject.toml                  # 依赖、ruff、pytest 配置
-├── Dockerfile
-├── docker-compose.yml
+├── Dockerfile                      # 多阶段非 root 生产镜像
+├── docker-compose.yml              # 后端 + SQLite WAL 卷 + 可选 Caddy HTTPS
+├── deploy/                         # entrypoint.sh / Caddyfile.example / backup_sqlite.sh
 ├── alembic.ini
 ├── alembic/                        # 数据库迁移脚本
 ├── app/
 │   ├── main.py                     # FastAPI 应用装配、挂载 /mcp、启停调度器
 │   ├── config.py                   # Pydantic Settings 环境变量配置
 │   ├── errors.py                   # 统一领域异常与 HTTP 错误码映射
+│   ├── scheduler.py                # APScheduler 定时任务注册（同步 + Token 续期）
 │   ├── db/
 │   │   ├── base.py                 # DeclarativeBase、Engine（SQLite WAL / PG）
 │   │   ├── session.py              # SessionLocal 与 FastAPI 依赖注入
 │   │   └── models.py               # 8 张核心 ORM 表定义
-│   ├── schemas/                    # 独立 Pydantic 模型（按域分文件）
-│   │   ├── common.py               # 分页、统一响应、错误体
+│   ├── schemas/                    # 独立 Pydantic 契约模型（按域分文件）
+│   │   ├── common.py               # 分页、统一响应、时区序列化、错误体
 │   │   ├── auth.py
 │   │   ├── dashboard.py
 │   │   ├── supply.py
 │   │   ├── order.py
 │   │   └── admin.py
-│   ├── jushuitan/
+│   ├── jushuitan/                  # 聚水潭开放平台网关与统一解析层
 │   │   ├── signer.py               # MD5 签名算法（纯函数，易于单测）
 │   │   ├── rate_limiter.py         # 进程级异步令牌桶（默认 4 req/s）
 │   │   ├── token_manager.py        # Token 持久化读取、并发加锁刷新、30 天续期
-│   │   ├── client.py               # httpx 异步客户端（组包、签名、限流、重试）
-│   │   └── gateway.py              # 按业务命名的聚水潭 API 方法封装
-│   ├── services/
-│   │   ├── auth_service.py         # 密码哈希（Argon2）、JWT 签发与校验、RBAC
-│   │   ├── settings_service.py     # system_settings 读写
-│   │   ├── audit_service.py        # 写操作审计记录落库与查询
-│   │   ├── supply_service.py       # 货源查询、缺货统计、单条实时校准
-│   │   ├── order_service.py        # 订单查询（拼装 SKU 货源）、放行/转异常/改备注/切仓/改快递/取消
-│   │   └── sync_service.py         # 全量初始化、定时增量同步、Webhook 消费
-│   ├── api/
+│   │   ├── client.py               # httpx 异步客户端（组包、签名、限流、读重试/写禁重试）
+│   │   ├── gateway.py              # 按业务命名的聚水潭读写 API 方法封装
+│   │   └── parsers.py              # 统一的聚水潭时间/订单/库存报文解析与落库辅助
+│   ├── services/                   # 领域业务层（单一真相源 + CQRS 分包）
+│   │   ├── orders/                 # 订单读写分离（query.py 只读查询 / commands.py 6 项写操作）
+│   │   ├── sync/                   # 同步引擎（windows.py 7 天分片 / engine.py 分域同步）
+│   │   ├── supply_service.py       # 货源唯一判定口径（available = qty - order_lock）
+│   │   ├── auth_service.py         # 密码哈希（Argon2id）、JWT 签发与校验
+│   │   ├── user_service.py         # 成员 CRUD 与最后活跃管理员保护
+│   │   ├── archive_service.py      # 店铺/分仓/物流/供销商基础档案只读查询
+│   │   ├── dashboard_service.py    # 工作台概览聚合
+│   │   ├── webhook_service.py      # Webhook 鉴权、报文解析与原子入库
+│   │   ├── settings_service.py     # system_settings 与同步游标读写
+│   │   └── audit_service.py        # 脱敏写操作审计记录落库与行级权限查询
+│   ├── api/                        # 薄 REST / Webhook 协议适配层（不直接写业务逻辑）
 │   │   ├── deps.py                 # 当前用户解析、require_roles(...) 权限守卫
 │   │   ├── auth.py                 # /api/v1/auth/*
 │   │   ├── dashboard.py            # /api/v1/dashboard
 │   │   ├── supply.py               # /api/v1/supply/*
 │   │   ├── orders.py               # /api/v1/orders/*
+│   │   ├── archives.py             # /api/v1/archives/*
 │   │   ├── admin.py                # /api/v1/admin/*
 │   │   └── webhook.py              # /webhooks/jushuitan/*
-│   ├── mcp_server/
+│   ├── mcp_server/                 # 薄只读 MCP 协议层（仅依赖只读 Service）
 │   │   ├── auth.py                 # Streamable HTTP Bearer API Key 中间件
 │   │   └── server.py               # FastMCP 实例与 6 个只读 Tool 定义
-│   └── scheduler.py                # APScheduler 定时任务注册（同步 + Token 续期）
-└── tests/
-    ├── test_signer.py              # 官方签名向量回归测试
-    ├── test_supply_service.py
-    ├── test_order_service.py
-    ├── test_auth_rbac.py
-    └── test_mcp_tools.py
+│   └── cli/                        # 独立命令行工具子包（保留根目录兼容入口）
+│       ├── dev_seed.py             # APP_ENV=dev 本地模拟数据种子
+│       ├── live_verify_checks.py   # 真实接口联调 5 项检查逻辑
+│       └── live_verify.py          # 联调自检报告与 CLI 入口
+└── tests/                          # 覆盖签名、网关、同步、货源、订单、RBAC、MCP、Webhook 与联调工具
 ```
 
 ---
