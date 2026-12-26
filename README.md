@@ -28,6 +28,7 @@
 - [聚水潭开放平台接口速查 (JUSHUITAN_OPEN_API)](./docs/JUSHUITAN_OPEN_API.md)
 - [后端项目开发计划 (DEV_PLAN)](./docs/DEV_PLAN.md)
 - [生产部署与运维手册 (DEPLOYMENT)](./docs/DEPLOYMENT.md)
+- [极空间 NAS Docker 部署指南 (DEPLOY_ZSPACE)](./docs/DEPLOY_ZSPACE.md)
 
 ## 当前状态
 

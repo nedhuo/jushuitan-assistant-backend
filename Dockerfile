@@ -26,7 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_PORT="8000"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends sqlite3 \
+    && apt-get install -y --no-install-recommends sqlite3 gosu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 appuser \
     && useradd --uid 1000 --gid 1000 --shell /bin/bash --create-home appuser \

@@ -1,0 +1,24 @@
+# 极空间 NAS 专用 Caddyfile（目标域名：jsterp.ggbangs.com）
+# 前提：jsterp.ggbangs.com 的 A/AAAA 记录已通过 DDNS 指向公网 IP，且路由器已将 80/443 转发到本机。
+
+jsterp.ggbangs.com {
+    # MCP Streamable HTTP 端点：禁用代理缓冲，避免 SSE / 流式响应被截断或超时
+    handle /mcp* {
+        reverse_proxy backend:8000 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # REST API、聚水潭 Webhook 回调、健康检查
+    handle {
+        encode zstd gzip
+        reverse_proxy backend:8000 {
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+}

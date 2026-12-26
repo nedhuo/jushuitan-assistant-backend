@@ -1,0 +1,68 @@
+# 极空间 NAS（ZSpace）专用 Docker Compose 配置
+# 目标域名：jsterp.ggbangs.com
+#
+# 使用方式：
+# 1. 在极空间文件管理中新建目录（例如 /Docker/jushuitan-assistant），内建子目录 data/
+# 2. 将本文件、.env 与 Caddyfile.zspace（若使用内置 Caddy）放入该目录
+# 3. 仅启动后端（配合极空间自带反代 / Lucky）：
+#      docker compose -f docker-compose.zspace.yml up -d
+# 4. 同时启动后端 + Caddy 自动 HTTPS（需路由器将 80/443 转发至本机）：
+#      docker compose -f docker-compose.zspace.yml --profile https up -d
+
+services:
+  backend:
+    image: ghcr.io/nedhuo/jushuitan-assistant-backend:latest
+    container_name: jushuitan-assistant-backend
+    restart: unless-stopped
+    # 启动时由 entrypoint.sh 自动修正 /app/data 目录归属后立刻通过 gosu 降权为非 root appuser 运行，
+    # 避免极空间文件管理器建的宿主机目录因属主不是 UID 1000 导致 SQLite 报 readonly 错误。
+    user: "0:0"
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      DATABASE_URL: "sqlite:///./data/jushuitan_assistant.db"
+    volumes:
+      - ./data:/app/data
+    ports:
+      # 如仅由同 Compose 内的 Caddy 访问，可收紧为 127.0.0.1:8000:8000；
+      # 若由极空间自带反向代理 / Lucky / 局域网测试访问，保持 8000:8000。
+      - "8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: jushuitan-assistant-caddy
+    profiles:
+      - https
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      # 若家宽 80/443 被运营商封锁，建议关闭本服务并改用极空间反代或 Lucky（DNS-01 证书）转发到 8000 端口
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.zspace:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
