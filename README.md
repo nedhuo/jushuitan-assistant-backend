@@ -26,6 +26,7 @@
 - [后端架构与数据设计 (ARCHITECTURE)](./docs/ARCHITECTURE.md)
 - [REST API 与 MCP 接口契约 (API_CONTRACT)](./docs/API_CONTRACT.md)
 - [聚水潭开放平台接口速查 (JUSHUITAN_OPEN_API)](./docs/JUSHUITAN_OPEN_API.md)
+- [后端项目开发计划 (DEV_PLAN)](./docs/DEV_PLAN.md)
 
 ## 当前状态
 
